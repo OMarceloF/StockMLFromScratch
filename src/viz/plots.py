@@ -298,3 +298,137 @@ def plot_acf_comparison(
 
     fig.tight_layout()
     return fig
+
+
+# ---------------------------------------------------------------------------
+# Optimisation
+# ---------------------------------------------------------------------------
+
+#: One-hue ordinal ramp for ordered quantities such as step sizes, light to dark.
+#: Validated with the dataviz `--ordinal` check against `SURFACE`: monotone
+#: lightness, visible step gaps, and the lightest step at 2.35:1 (floor 2:1).
+ORDINAL_BLUE = ("#6aabf1", "#257de0", "#1757ac", "#0e3d7e")
+
+
+def plot_gd_convergence(
+    error_standardised: np.ndarray,
+    error_raw: np.ndarray,
+    *,
+    stop_cost_change: int,
+    stop_gradient: int,
+    raw_iterations_needed: int,
+    max_iter: int = 2_000,
+) -> plt.Figure:
+    """Distance from gradient descent's coefficients to the exact solution.
+
+    Two lessons in one panel. The gap between the lines is what standardising
+    buys. The two markers on the blue line show why the stopping rule tests the
+    gradient: a cost that has stopped changing does not mean coefficients that
+    have stopped being wrong.
+
+    Parameters
+    ----------
+    error_standardised, error_raw
+        Per-iteration coefficient error (max absolute error over the largest
+        exact coefficient), starting at iteration 0.
+    stop_cost_change, stop_gradient
+        Iterations where each stopping rule fires on the standardised run.
+    raw_iterations_needed
+        Iterations the raw run needs to meet the gradient rule, quoted in text
+        because it lies far off the right edge of the chart.
+    """
+    fig, ax = plt.subplots(figsize=(9, 4.6))
+    steps = np.arange(max_iter + 1)
+
+    ax.plot(steps, error_raw[: max_iter + 1], color=SERIES_2, label="raw features")
+    ax.plot(steps, error_standardised[: max_iter + 1], color=SERIES_1,
+            label="standardised features")
+
+    for k, text, offset in [
+        (stop_cost_change, f"cost stops changing (tol 1e-6)\niteration {stop_cost_change:,}: "
+                           f"coefficients {error_standardised[stop_cost_change]:.1%} off",
+         (14, 18)),
+        (stop_gradient, f"gradient below 1e-6 (the rule used)\niteration {stop_gradient:,}: "
+                        f"{error_standardised[stop_gradient]:.4%} off",
+         (14, 14)),
+    ]:
+        ax.plot(k, error_standardised[k], marker="o", markersize=8, color=SERIES_1,
+                markeredgecolor=SURFACE, markeredgewidth=2, zorder=3)
+        ax.annotate(text, xy=(k, error_standardised[k]), xytext=offset,
+                    textcoords="offset points", fontsize=9, color=INK_SECONDARY,
+                    va="bottom")
+
+    ax.annotate("raw", xy=(max_iter, error_raw[max_iter]), xytext=(6, 0),
+                textcoords="offset points", va="center", fontsize=9, color=INK_SECONDARY)
+    ax.annotate("standardised", xy=(max_iter, error_standardised[max_iter]), xytext=(6, 0),
+                textcoords="offset points", va="center", fontsize=9, color=INK_SECONDARY)
+    _annotate(ax, f"raw features reach the same gradient rule\nonly after "
+                  f"{raw_iterations_needed:,} iterations "
+                  f"({raw_iterations_needed / stop_gradient:.0f}x)", loc="lower left")
+
+    ax.set_yscale("log")
+    ax.set_title("Gradient descent reaches the normal-equation solution, if the features are scaled")
+    ax.set_xlabel("iteration")
+    ax.set_ylabel("coefficient error (relative)")
+    ax.set_xlim(0, max_iter * 1.1)
+    ax.legend(loc="center right")
+
+    fig.tight_layout()
+    return fig
+
+
+def plot_learning_rate_sweep(
+    cost_gaps: dict[str, np.ndarray],
+    diverging: tuple[str, np.ndarray],
+    *,
+    max_iter: int = 3_000,
+    floor: float = 1e-14,
+) -> plt.Figure:
+    """Relative cost gap per iteration, for several fixed step sizes.
+
+    Parameters
+    ----------
+    cost_gaps
+        Label -> ``(J_k - J*) / (J_0 - J*)``, ordered from the smallest step to
+        the largest stable one. Drawn on the ordinal blue ramp, since step size
+        is an ordered quantity.
+    diverging
+        (label, gap) for a step past ``2 / L``, drawn in the second series colour.
+    floor
+        Gaps below this are rounding noise and are not drawn.
+    """
+    if len(cost_gaps) > len(ORDINAL_BLUE):
+        raise ValueError(f"at most {len(ORDINAL_BLUE)} stable steps fit the ramp")
+
+    fig, ax = plt.subplots(figsize=(9, 4.6))
+    steps = np.arange(max_iter + 1)
+
+    for colour, (label, gap) in zip(ORDINAL_BLUE, cost_gaps.items()):
+        shown = np.where(gap[: max_iter + 1] > floor, gap[: max_iter + 1], np.nan)
+        ax.plot(steps, shown, color=colour, label=label)
+        last = int(np.flatnonzero(~np.isnan(shown))[-1])
+        ax.annotate(label.split(" (")[0], xy=(last, shown[last]), xytext=(6, 4),
+                    textcoords="offset points", fontsize=9, color=INK_SECONDARY,
+                    va="bottom", ha="left")
+
+    label, gap = diverging
+    top = 1e3
+    ax.plot(steps, gap[: max_iter + 1], color=SERIES_2, label=label)
+    exits = np.flatnonzero(gap[: max_iter + 1] > top / 10)
+    if exits.size:
+        k = int(exits[0])
+        ax.annotate(label.split(" (")[0], xy=(k, gap[k]), xytext=(8, 0),
+                    textcoords="offset points", fontsize=9, color=INK_SECONDARY,
+                    va="center", ha="left")
+
+    ax.set_yscale("log")
+    ax.set_ylim(floor, top)
+    ax.set_xlim(0, max_iter * 1.12)
+    ax.set_title("The fastest stable step sits 0.75% below the divergence limit 2/L")
+    ax.set_xlabel("iteration")
+    ax.set_ylabel("remaining cost gap (relative)")
+    ax.legend(loc="upper right", title="learning rate, as a fraction of 2/L",
+              title_fontsize=9)
+
+    fig.tight_layout()
+    return fig
