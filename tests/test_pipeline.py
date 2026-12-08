@@ -264,6 +264,30 @@ class TestNaivePriceFeatures:
         got = build_naive_price_features(prices)
         assert list(got.columns) == NAIVE_PRICE_COLUMNS
 
+    def test_includes_todays_close(self, prices):
+        """The fairness guarantee of Experiment 0.
+
+        The baseline it is judged against, "tomorrow equals today", uses the
+        close at t. The first version of these features started at lag 1, so
+        the model was a day behind its opponent -- and lost 22 of 22 folds for
+        that reason alone. With today's close available it ties the baseline,
+        which is the honest version of the lesson. Today's close is known at t,
+        so it breaks no rule.
+        """
+        got = build_naive_price_features(prices)
+        assert got["close_lag_0"].to_numpy() == pytest.approx(prices["close"].to_numpy())
+
+    def test_no_feature_looks_ahead(self, prices):
+        """Rewriting every price after a cutoff must not move a feature before it."""
+        cutoff = prices["date"].quantile(0.5)
+        future = prices["date"] > cutoff
+        altered = prices.copy()
+        altered.loc[future, "close"] = altered.loc[future, "close"] * 3.0 + 7.0
+
+        before = build_naive_price_features(prices).loc[~future]
+        after = build_naive_price_features(altered).loc[~future]
+        pd.testing.assert_frame_equal(before, after)
+
     def test_lag_one_is_yesterdays_close(self, prices):
         got = build_naive_price_features(prices)
         aapl = prices["ticker"] == "AAA"

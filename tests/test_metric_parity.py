@@ -148,6 +148,20 @@ class TestMathematicalProperties:
         for elsewhere in (-5.0, 0.0, 5.0):
             assert reg.r_squared(y, p, reference=elsewhere) >= strictest - 1e-12
 
+    def test_skill_against_a_constant_is_r2(self, seed):
+        """No sklearn counterpart, so it is pinned to `r_squared`, which has one."""
+        y, p = regression_sample(seed, 2_000, 1.0, 0.8)
+        assert reg.skill_score(y, p, baseline=np.full_like(y, y.mean())) == pytest.approx(
+            reg.r_squared(y, p, reference="self"), rel=1e-12)
+
+    def test_swapping_model_and_baseline_inverts_the_sse_ratio(self, seed):
+        """Swap model and baseline: s' = 1 - 1/(1 - s), from the same two SSEs."""
+        y, p = regression_sample(seed, 2_000, 1.0, 0.8)
+        q = 0.9 * y + np.random.default_rng(seed + 100).normal(0, 1.1, y.size)
+        forward = reg.skill_score(y, p, baseline=q)
+        backward = reg.skill_score(y, q, baseline=p)
+        assert backward == pytest.approx(1.0 - 1.0 / (1.0 - forward), rel=1e-9)
+
     def test_mse_is_zero_only_for_exact_predictions(self, seed):
         y, p = regression_sample(seed, 500, 1.0, 0.8)
         assert reg.mean_squared_error(y, y) == 0.0
@@ -241,7 +255,7 @@ class TestCoverageGuard:
 
     REGRESSION_METRICS = {
         "mean_squared_error", "root_mean_squared_error", "mean_absolute_error",
-        "median_absolute_error", "r_squared", "regression_scores",
+        "median_absolute_error", "r_squared", "regression_scores", "skill_score",
     }
     CLASSIFICATION_METRICS = {
         "confusion_matrix", "accuracy", "precision", "recall", "specificity",

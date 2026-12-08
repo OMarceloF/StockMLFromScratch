@@ -60,7 +60,12 @@ FEATURE_COLUMNS = (
 #: Features for Experiment 0 only. Deliberately raw prices on their natural
 #: scale -- the opposite of every rule the real feature set follows. Reproducing
 #: the mistake the project dismantles requires making it faithfully.
-NAIVE_PRICE_COLUMNS = ["close_lag_1", "close_lag_2", "close_lag_5"]
+#:
+#: Lag 0 is today's close, known at t and therefore legal. Its absence in the
+#: first version handed the "tomorrow equals today" baseline a day of
+#: information the model did not have; see `build_naive_price_features`.
+NAIVE_PRICE_LAGS = (0, 1, 2)
+NAIVE_PRICE_COLUMNS = [f"close_lag_{lag}" for lag in NAIVE_PRICE_LAGS]
 
 
 @dataclass
@@ -128,18 +133,25 @@ def build_features(df: pd.DataFrame, *, returns: pd.Series | None = None) -> pd.
 
 
 def build_naive_price_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Lagged raw closing prices, for Experiment 0 only.
+    """Today's and recent raw closing prices, for Experiment 0 only.
 
     Every other feature in this project is scale-free by design. These are not,
-    and that is the point: a model fed yesterday's price to predict tomorrow's
-    price will report an R^2 of roughly 0.9996 and a coefficient near 1.0 on
-    `close_lag_1`, having learned nothing whatsoever.
+    and that is the point: a model fed today's price to predict tomorrow's
+    reports an R^2 of about 0.9995 and puts a coefficient of ~1.00 on
+    `close_lag_0` -- it has learned "tomorrow equals today", which a rule with
+    no parameters scores identically.
+
+    **Correction.** The first version used lags 1, 2 and 5 only. The model was
+    then a day behind the baseline it was compared with, and "lost 22 of 22
+    folds with 1.40x the RMSE" -- a headline produced entirely by that missing
+    day. With today's close included it ties the baseline (RMSE ratio 1.001,
+    8 of 22 folds won): the honest form of the lesson.
     """
     groups = df["ticker"]
     return pd.DataFrame(
         {
             f"close_lag_{lag}": df["close"].groupby(groups, observed=True).shift(lag)
-            for lag in (1, 2, 5)
+            for lag in NAIVE_PRICE_LAGS
         },
         index=df.index,
     )[NAIVE_PRICE_COLUMNS]

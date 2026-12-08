@@ -38,7 +38,9 @@ import numpy as np
 ArrayLike = np.ndarray | list[float]
 
 
-def _validate(y_true: ArrayLike, y_pred: ArrayLike) -> tuple[np.ndarray, np.ndarray]:
+def _validate(
+    y_true: ArrayLike, y_pred: ArrayLike, *, pred_name: str = "y_pred"
+) -> tuple[np.ndarray, np.ndarray]:
     """Coerce to float arrays and reject anything that would score silently wrong.
 
     NaN is refused rather than dropped. A metric that quietly skips missing
@@ -49,13 +51,13 @@ def _validate(y_true: ArrayLike, y_pred: ArrayLike) -> tuple[np.ndarray, np.ndar
     pred = np.asarray(y_pred, dtype=float).ravel()
 
     if true.shape != pred.shape:
-        raise ValueError(f"shape mismatch: y_true {true.shape} vs y_pred {pred.shape}")
+        raise ValueError(f"shape mismatch: y_true {true.shape} vs {pred_name} {pred.shape}")
     if true.size == 0:
         raise ValueError("cannot score an empty array")
     if not np.isfinite(true).all():
         raise ValueError("y_true contains NaN or infinity")
     if not np.isfinite(pred).all():
-        raise ValueError("y_pred contains NaN or infinity")
+        raise ValueError(f"{pred_name} contains NaN or infinity")
 
     return true, pred
 
@@ -135,6 +137,39 @@ def r_squared(
             "no variation to explain"
         )
     return 1.0 - ss_res / ss_tot
+
+
+def skill_score(y_true: ArrayLike, y_pred: ArrayLike, *, baseline: ArrayLike) -> float:
+    """Improvement over a baseline's predictions: ``1 - SSE(model) / SSE(baseline)``.
+
+    `r_squared` is the special case where the baseline is a constant, and that
+    constant is what makes R^2 easy to inflate: a target that barely moves from
+    one row to the next is "explained" almost entirely by any prediction that
+    tracks its level. Experiment 0 scores 0.9995 against the training mean and
+    -0.002 against "tomorrow equals today" -- the same predictions, judged
+    against a baseline that knows what the model knows.
+
+    1 is perfect, 0 is no better than the baseline, and below 0 is worse.
+
+    Parameters
+    ----------
+    baseline
+        The baseline's prediction for every row, aligned with `y_true`.
+
+    Raises
+    ------
+    ValueError
+        If the baseline is perfect (``SSE == 0``): the ratio is 0/0, refused for
+        the reason given in `r_squared`.
+    """
+    true, pred = _validate(y_true, y_pred)
+    _, base = _validate(true, baseline, pred_name="baseline")
+
+    sse_model = float(np.sum((true - pred) ** 2))
+    sse_baseline = float(np.sum((true - base) ** 2))
+    if sse_baseline == 0.0:
+        raise ValueError("skill is undefined: the baseline predicts every value exactly")
+    return 1.0 - sse_model / sse_baseline
 
 
 @dataclass(frozen=True)

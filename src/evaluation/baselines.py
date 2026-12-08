@@ -13,8 +13,8 @@ Four baselines, one per experiment:
                               which is what makes that metric's zero meaningful.
     PersistenceBaseline       predicts that the next window looks like the last
                               one. No fitting at all. The honest naive rule --
-                              and for Experiment 0, the rule that beats the
-                              model outright.
+                              and for Experiment 0, the rule the model can only
+                              tie: same R^2, RMSE ratio 1.001.
     FittedPersistenceBaseline the same idea, but with the slope and intercept
                               fitted. The *hard* opponent, and the one a model
                               with thirteen features actually has to beat.
@@ -80,7 +80,8 @@ class PersistenceBaseline:
     There is nothing to fit -- the slope is pinned at 1 and the intercept at 0.
     That is the point. It is the rule someone would use without a model at all,
     and on this dataset it reaches walk-forward R^2 0.31 on log volatility and
-    roughly 0.9996 on raw price.
+    0.9995 on raw price -- exactly what least squares reaches with today's and
+    the two previous closes (`notebooks/02_exp0_naive_price.ipynb`).
 
     `fit` exists only so the runner can treat it like every other estimator.
     """

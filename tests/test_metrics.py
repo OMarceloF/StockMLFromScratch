@@ -22,6 +22,7 @@ from src.evaluation.metrics import (
     r_squared,
     regression_scores,
     root_mean_squared_error,
+    skill_score,
 )
 
 
@@ -207,3 +208,48 @@ class TestRegressionScores:
         y, p = random_pair
         text = str(regression_scores(y, p, reference=0.0))
         assert "rmse=" in text and "R2(oos)=" in text and "R2(self)=" in text
+
+
+class TestSkillScore:
+    """Improvement over a named baseline: ``1 - SSE(model) / SSE(baseline)``.
+
+    R^2 is the special case where the baseline is a constant. Experiment 0 is
+    why the general case is needed: against the mean it scores 0.9995, against
+    "tomorrow equals today" it scores about zero.
+    """
+
+    def test_hand_computed(self):
+        # SSE(model) = 1, SSE(baseline) = 1 + 0 + 1 = 2
+        assert skill_score([1.0, 2.0, 3.0], [1.0, 2.0, 4.0],
+                           baseline=[2.0, 2.0, 2.0]) == pytest.approx(0.5)
+
+    def test_the_baseline_scores_zero_against_itself(self, random_pair):
+        y, p = random_pair
+        assert skill_score(y, p, baseline=p) == 0.0
+
+    def test_a_perfect_prediction_scores_one(self, random_pair):
+        y, p = random_pair
+        assert skill_score(y, y, baseline=p) == 1.0
+
+    def test_losing_to_the_baseline_is_negative(self, random_pair):
+        y, p = random_pair
+        assert skill_score(y, p, baseline=y + 0.01) < 0.0
+
+    def test_a_constant_baseline_reduces_to_r_squared(self, random_pair):
+        y, p = random_pair
+        for c in (float(np.mean(y)), 0.0, 3.0):
+            assert skill_score(y, p, baseline=np.full_like(y, c)) == pytest.approx(
+                r_squared(y, p, reference=c), rel=1e-12)
+
+    def test_rejects_a_baseline_of_the_wrong_length(self):
+        with pytest.raises(ValueError, match="shape mismatch"):
+            skill_score([1.0, 2.0], [1.0, 2.0], baseline=[1.0])
+
+    def test_rejects_nan_in_the_baseline(self):
+        with pytest.raises(ValueError, match="NaN"):
+            skill_score([1.0, 2.0], [1.0, 2.0], baseline=[1.0, np.nan])
+
+    def test_rejects_a_perfect_baseline(self):
+        """0/0, refused for the same reason `r_squared` refuses it."""
+        with pytest.raises(ValueError, match="undefined"):
+            skill_score([1.0, 2.0], [1.5, 2.0], baseline=[1.0, 2.0])

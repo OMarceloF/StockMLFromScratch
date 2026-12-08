@@ -432,3 +432,125 @@ def plot_learning_rate_sweep(
 
     fig.tight_layout()
     return fig
+
+
+# ---------------------------------------------------------------------------
+# Experiment 0
+# ---------------------------------------------------------------------------
+
+def plot_same_predictions_two_scales(
+    price_true: np.ndarray,
+    price_pred: np.ndarray,
+    return_true: np.ndarray,
+    return_pred: np.ndarray,
+    *,
+    r2_price: float,
+    r2_return: float,
+    return_limit: float = 0.10,
+) -> plt.Figure:
+    """One set of predictions, scored as prices and then as returns.
+
+    Left: predicted against actual next-day close, on log axes because prices
+    run from cents to thousands of dollars. Right: the very same rows rewritten as
+    ``price / today - 1``. A forecast of tomorrow's price is a forecast of
+    tomorrow's return plus a number already known; the right panel removes the
+    known part and shows what is left.
+
+    Parameters
+    ----------
+    price_true, price_pred, return_true, return_pred
+        Aligned arrays for the rows to draw -- pass a sample, a million points
+        only add ink.
+    r2_price, r2_return
+        Scores on the full set, quoted in each panel.
+    return_limit
+        Half-width of the return axes, as a fraction.
+    """
+    fig, (left, right) = plt.subplots(1, 2, figsize=(11, 4.9))
+    dot = dict(s=5, color=SERIES_1, alpha=0.18, linewidths=0, rasterized=True)
+
+    left.scatter(price_true, price_pred, **dot)
+    both = np.concatenate([price_true, price_pred])
+    low, high = both[both > 0].min(), both.max()
+    left.plot([low, high], [low, high], color=INK_MUTED, linewidth=1.0)
+    left.set_xscale("log")
+    left.set_yscale("log")
+    left.set_title("As prices: R² = {:.4f}".format(r2_price))
+    left.set_xlabel("actual next-day close ($, log scale)")
+    left.set_ylabel("predicted close ($, log scale)")
+    _annotate(left, "every point on the diagonal:\nlooks like a near-perfect model",
+              loc="upper left")
+
+    pct = 100.0
+    right.scatter(return_true * pct, return_pred * pct, **dot)
+    lim = return_limit * pct
+    right.plot([-lim, lim], [-lim, lim], color=INK_MUTED, linewidth=1.0)
+    right.set_xlim(-lim, lim)
+    right.set_ylim(-lim, lim)
+    right.set_aspect("equal")
+    right.set_title("Same rows as returns: R² = {:+.3f}".format(r2_return))
+    right.set_xlabel("actual next-day return (%)")
+    right.set_ylabel("predicted return (%)")
+    _annotate(right, "a perfect model would lie on the diagonal;\n"
+                     "this one predicts ~0% change nearly every day", loc="upper left")
+
+    fig.suptitle("Experiment 0: the R² came from the price level, not from the forecast",
+                 fontsize=12, fontweight="semibold", color=INK_PRIMARY)
+    fig.tight_layout()
+    return fig
+
+
+def plot_error_vs_price_level(
+    monthly_rmse: pd.Series,
+    by_level: pd.DataFrame,
+) -> plt.Figure:
+    """The dollar error tracks the price level, over time and across stocks.
+
+    Parameters
+    ----------
+    monthly_rmse
+        Out-of-sample RMSE in dollars, indexed by month.
+    by_level
+        One row per price bucket (e.g. deciles of today's close), with columns
+        `price` (median close in the bucket), `mae` (mean absolute error, $)
+        and `mae_pct` (mean absolute error as % of `price`).
+    """
+    fig, (left, right) = plt.subplots(1, 2, figsize=(11, 4.6),
+                                      gridspec_kw={"width_ratios": [1.5, 1]})
+
+    left.plot(monthly_rmse.index, monthly_rmse.to_numpy(), color=SERIES_1, linewidth=1.4)
+    left.set_title("Residuals over time: the dollar error rises with prices")
+    left.set_ylabel("monthly RMSE ($)")
+    left.set_ylim(bottom=0)
+    months = 36
+    first = monthly_rmse.iloc[:months].median()
+    last = monthly_rmse.iloc[-months:].median()
+    _annotate(left, f"median monthly RMSE: ${first:.2f} in the first three years,\n"
+                    f"${last:.2f} in the last three", loc="upper left")
+
+    price, mae = by_level["price"].to_numpy(), by_level["mae"].to_numpy()
+    share = float(np.median(by_level["mae_pct"]))
+    span = np.array([price.min(), price.max()])
+    right.plot(span, span * share / 100.0, color=INK_MUTED, linewidth=1.0)
+    right.annotate(f"constant {share:.1f}% of price", xy=(span[0], span[0] * share / 100.0),
+                   xytext=(10, -2), textcoords="offset points", ha="left", va="top",
+                   fontsize=9, color=INK_SECONDARY)
+    right.plot(price, mae, color=SERIES_1, marker="o",
+               markersize=8, markeredgecolor=SURFACE, markeredgewidth=2)
+    right.set_xscale("log")
+    right.set_yscale("log")
+    dollars = mpl.ticker.FuncFormatter(lambda v, _: f"${v:g}")
+    for axis in (right.xaxis, right.yaxis):
+        axis.set_major_locator(mpl.ticker.LogLocator(subs=(1.0, 2.0, 5.0)))
+        axis.set_major_formatter(dollars)
+        axis.set_minor_formatter(mpl.ticker.NullFormatter())
+    right.set_title("Error against price level")
+    right.set_xlabel("median close in each price decile (log)")
+    right.set_ylabel("mean absolute error (log)")
+    lo, hi = by_level["mae_pct"].min(), by_level["mae_pct"].max()
+    _annotate(right, f"{price[-1] / price[0]:.0f}x the price, {mae[-1] / mae[0]:.0f}x the error:\n"
+                     f"the miss is a share of price,\n{lo:.1f}-{hi:.1f}% in every decile",
+              loc="upper left")
+
+    fig.tight_layout()
+    return fig
