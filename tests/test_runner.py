@@ -10,10 +10,20 @@ synthetic data, so a failure points at the loop rather than at a model.
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.linear_model import LinearRegression as SklearnLinearRegression
+from sklearn.metrics import r2_score as sklearn_r2_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler as SklearnScaler
 
 from src.evaluation.baselines import FittedPersistenceBaseline, PersistenceBaseline
 from src.evaluation.metrics import r_squared
-from src.evaluation.runner import Candidate, predict_walk_forward, summarize, walk_forward
+from src.evaluation.runner import (
+    Candidate,
+    coefficient_paths,
+    predict_walk_forward,
+    summarize,
+    walk_forward,
+)
 from src.evaluation.splitters import WalkForwardSplitter
 from src.models.linear_regression import LinearRegression
 
@@ -330,6 +340,66 @@ class TestPredictions:
                                  candidates=[Candidate("ols", ("x",), LinearRegression)])
 
 
+class TestCoefficientPaths:
+    """The `coef` tuples of one candidate, as a year x feature table."""
+
+    @pytest.fixture
+    def ols(self):
+        return Candidate("ols", ("x", "noise"), LinearRegression, scale=False)
+
+    def test_one_row_per_fold_one_column_per_feature(self, frame, splitter, ols):
+        results = walk_forward(frame, target="y", candidates=[ols], splitter=splitter)
+        paths = coefficient_paths(results, ols)
+        assert list(paths.columns) == ["x", "noise"]
+        assert paths.index.name == "year"
+        assert paths.index.tolist() == [2002, 2003, 2004]
+
+    def test_values_are_the_fitted_coefficients(self, frame, splitter, ols):
+        results = walk_forward(frame, target="y", candidates=[ols], splitter=splitter)
+        paths = coefficient_paths(results, ols)
+        assert paths["x"].to_numpy() == pytest.approx(np.full(3, 2.0), rel=0.05)
+        assert paths["noise"].abs().max() < 0.1
+
+    def test_picks_the_named_candidate_only(self, frame, splitter, ols):
+        other = Candidate("other", ("noise",), LinearRegression, scale=False)
+        results = walk_forward(frame, target="y", candidates=[ols, other], splitter=splitter)
+        assert list(coefficient_paths(results, other).columns) == ["noise"]
+
+    def test_rejects_an_unknown_candidate(self, frame, splitter, ols):
+        results = walk_forward(frame, target="y", candidates=[ols], splitter=splitter)
+        with pytest.raises(ValueError, match="no results"):
+            coefficient_paths(results, Candidate("absent", ("x",), LinearRegression))
+
+    @pytest.fixture
+    def hand_built(self):
+        return pd.DataFrame({
+            "year": [2003, 2002, 2004],
+            "candidate": ["ols"] * 3,
+            "coef": [(2.0, 0.1), (1.9, 0.0), (2.1, -0.1)],
+        })
+
+    def test_sorts_the_years(self, hand_built, ols):
+        paths = coefficient_paths(hand_built, ols)
+        assert paths.index.tolist() == [2002, 2003, 2004]
+        assert paths["x"].tolist() == [1.9, 2.0, 2.1]
+
+    def test_rejects_a_repeated_year(self, hand_built, ols):
+        twice = pd.concat([hand_built, hand_built.iloc[[0]]], ignore_index=True)
+        with pytest.raises(ValueError, match="2003"):
+            coefficient_paths(twice, ols)
+
+    def test_rejects_the_wrong_number_of_coefficients(self, hand_built):
+        wider = Candidate("ols", ("x", "noise", "extra"), LinearRegression)
+        with pytest.raises(ValueError, match="expected 3"):
+            coefficient_paths(hand_built, wider)
+
+    def test_rejects_a_candidate_without_coefficients(self, frame, splitter):
+        rule = Candidate("rule", ("x",), PersistenceBaseline, scale=False)
+        results = walk_forward(frame, target="y", candidates=[rule], splitter=splitter)
+        with pytest.raises(ValueError, match="coefficients"):
+            coefficient_paths(results, rule)
+
+
 class TestEndToEnd:
     def test_persistence_ties_ols_when_the_answer_is_the_last_value(self):
         """Experiment 0 in miniature: target = tomorrow's value of a random walk.
@@ -357,3 +427,54 @@ class TestEndToEnd:
         assert table.loc["ols", "rmse_ratio"] == pytest.approx(1.0, abs=0.02)
         assert all(c[0] == pytest.approx(1.0, abs=0.02)
                    for c in results.loc[results["candidate"] == "ols", "coef"])
+
+
+class TestSklearnEstimators:
+    """The runner only needs `fit`/`predict`, so sklearn models run through it as is.
+
+    This is how Experiment 1 is checked against sklearn fold by fold: same
+    folds, same rows, an sklearn pipeline in place of the from-scratch scaler
+    and model.
+    """
+
+    @pytest.fixture
+    def pair(self):
+        return [
+            Candidate("scratch", ("x", "noise"), LinearRegression),
+            Candidate("sklearn", ("x", "noise"),
+                      lambda: make_pipeline(SklearnScaler(), SklearnLinearRegression()),
+                      scale=False),
+        ]
+
+    def test_an_sklearn_pipeline_reproduces_the_scratch_predictions(self, frame, splitter, pair):
+        """Shows the loop runs sklearn objects unchanged. It cannot check the scaling:
+        least-squares predictions do not change when the features are rescaled."""
+        preds = predict_walk_forward(frame, target="y", candidates=pair, splitter=splitter)
+        wide = preds.pivot_table(index=preds.index, columns="candidate", values="y_pred")
+
+        np.testing.assert_allclose(wide["sklearn"], wide["scratch"], rtol=0, atol=1e-10)
+
+    def test_both_get_the_same_out_of_sample_r2(self, frame, splitter, pair):
+        results = walk_forward(frame, target="y", candidates=pair, splitter=splitter)
+        r2 = results.pivot(index="year", columns="candidate", values="r2_oos")
+
+        np.testing.assert_allclose(r2["sklearn"], r2["scratch"], rtol=0, atol=1e-12)
+
+    def test_r2_self_is_what_sklearn_r2_score_reports(self, frame, splitter, pair):
+        """`r2_score` uses the test-year mean: `r2_self`, not the headline `r2_oos`."""
+        results = walk_forward(frame, target="y", candidates=pair[:1], splitter=splitter)
+        preds = predict_walk_forward(frame, target="y", candidates=pair[:1], splitter=splitter)
+        expected = preds.groupby("year").apply(
+            lambda g: sklearn_r2_score(g["y_true"], g["y_pred"]), include_groups=False)
+
+        by_year = results.set_index("year")
+        np.testing.assert_allclose(by_year["r2_self"], expected, rtol=1e-12)
+        assert (by_year["r2_oos"] > by_year["r2_self"]).all()  # the training mean is never a better reference
+
+    def test_a_pipeline_exposes_no_coefficients(self, frame, splitter, pair):
+        """`coef_` lives on the pipeline's last step, so the runner records none."""
+        results = walk_forward(frame, target="y", candidates=pair[1:], splitter=splitter)
+
+        assert set(results["coef"]) == {()}
+        with pytest.raises(ValueError, match="no coefficients"):
+            coefficient_paths(results, pair[1])

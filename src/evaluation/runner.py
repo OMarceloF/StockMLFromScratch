@@ -260,6 +260,33 @@ def predict_walk_forward(
     return result
 
 
+def coefficient_paths(results: pd.DataFrame, candidate: Candidate) -> pd.DataFrame:
+    """One candidate's coefficients, fold by fold: a year x feature table.
+
+    Units follow the candidate's `scale` setting (see `walk_forward`). Under the
+    expanding walk-forward, neighbouring folds share almost all their training
+    rows, so these paths understate how much a coefficient really moves; fit
+    on disjoint periods to test stability.
+    """
+    rows = results[results["candidate"] == candidate.name].sort_values("year")
+    if rows.empty:
+        raise ValueError(f"no results for candidate {candidate.name!r}")
+    repeated = sorted(set(rows.loc[rows["year"].duplicated(), "year"]))
+    if repeated:
+        raise ValueError(f"candidate {candidate.name!r} has repeated years {repeated}")
+
+    expected = len(candidate.features)
+    lengths = {len(c) for c in rows["coef"]}
+    if lengths == {0}:
+        raise ValueError(f"candidate {candidate.name!r} has no coefficients (no coef_)")
+    if lengths != {expected}:
+        raise ValueError(
+            f"candidate {candidate.name!r}: got {sorted(lengths)} coefficients, expected {expected}"
+        )
+    return pd.DataFrame(rows["coef"].tolist(), columns=list(candidate.features),
+                        index=pd.Index(rows["year"].to_numpy(), name="year"))
+
+
 def summarize(results: pd.DataFrame, *, baseline: str) -> pd.DataFrame:
     """One line per candidate, judged against a named baseline.
 

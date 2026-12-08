@@ -20,6 +20,7 @@ supplies, which turns dark axis text invisible in dark mode.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import matplotlib as mpl
@@ -28,6 +29,7 @@ import numpy as np
 import pandas as pd
 
 from src import config
+from src.evaluation.diagnostics import coefficient_stability
 
 # ---------------------------------------------------------------------------
 # Palette
@@ -552,5 +554,291 @@ def plot_error_vs_price_level(
                      f"the miss is a share of price,\n{lo:.1f}-{hi:.1f}% in every decile",
               loc="upper left")
 
+    fig.tight_layout()
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Experiment 1
+# ---------------------------------------------------------------------------
+
+#: Annualised volatility levels used as tick marks on log-volatility axes.
+_VOL_TICKS = (0.10, 0.20, 0.40, 0.80, 1.60)
+
+
+def _vol_axis(axis: mpl.axis.Axis, ticks: tuple[float, ...] = _VOL_TICKS) -> None:
+    """Label a log-volatility axis in annualised percent."""
+    axis.set_major_locator(mpl.ticker.FixedLocator(np.log(ticks)))
+    axis.set_major_formatter(mpl.ticker.FuncFormatter(lambda v, _: f"{100 * np.exp(v):.0f}%"))
+
+
+def plot_r2_by_fold(
+    r2: pd.DataFrame,
+    skill: pd.Series,
+    *,
+    model: str,
+    hard_baseline: str,
+    easy_baseline: str,
+    notes: dict[int, str],
+) -> plt.Figure:
+    """R^2 per test year for the model and both baselines, and the skill gap.
+
+    Parameters
+    ----------
+    r2
+        Out-of-sample R^2, indexed by year, one column per candidate.
+    skill
+        Per-year skill of the model against `hard_baseline`.
+    notes
+        Year -> short note for the years worth explaining, listed in a corner.
+    """
+    fig, (top, bottom) = plt.subplots(2, 1, figsize=(10, 6.4), sharex=True,
+                                      gridspec_kw={"height_ratios": [2, 1]})
+    years = r2.index.to_numpy()
+    for name, colour in ((model, SERIES_1), (hard_baseline, SERIES_2), (easy_baseline, INK_MUTED)):
+        top.plot(years, r2[name], color=colour, marker="o", markersize=5, label=name)
+    top.axhline(0.0, color=AXIS, linewidth=1.0)
+    _annotate(top, "\n".join(notes.values()), loc="upper right")
+    top.set_ylim(top=0.95)
+    top.set_ylabel("out-of-sample R²")
+    top.set_title("R² moves with the year; the model's lead over the baselines moves much less")
+    top.legend(loc="lower left", ncol=3)
+
+    bottom.bar(skill.index.to_numpy(), skill.to_numpy(), color=SERIES_1, width=0.7)
+    bottom.axhline(0.0, color=AXIS, linewidth=1.0)
+    bottom.set_ylabel(f"skill vs\n{hard_baseline}")
+    bottom.set_xlabel("test year")
+    _annotate(bottom, f"mean {skill.mean():.2f}, positive in {(skill > 0).sum()} of {len(skill)} years",
+              loc="upper right")
+    fig.tight_layout()
+    return fig
+
+
+def plot_predicted_vs_realised(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    calibration: pd.DataFrame,
+    *,
+    intercept: float,
+    slope: float,
+) -> plt.Figure:
+    """Density of predicted against realised log volatility, and its calibration.
+
+    Parameters
+    ----------
+    y_true, y_pred
+        Realised and predicted log volatility (all out-of-sample rows).
+    calibration
+        Output of `diagnostics.calibration_table` for the same rows.
+    intercept, slope
+        Output of `diagnostics.mincer_zarnowitz` for the same rows.
+    """
+    fig, (left, right) = plt.subplots(1, 2, figsize=(11, 5.0))
+    ramp = mpl.colors.LinearSegmentedColormap.from_list("blue", [SURFACE, *ORDINAL_BLUE])
+    lo, hi = np.log(0.06), np.log(2.0)
+    left.hexbin(y_pred, y_true, gridsize=70, bins="log", cmap=ramp, mincnt=1,
+                extent=(lo, hi, lo, hi), linewidths=0)
+    left.plot([lo, hi], [lo, hi], color=INK_SECONDARY, linewidth=1.0)
+    left.set_xlim(lo, hi)
+    left.set_ylim(lo, hi)
+    for axis in (left.xaxis, left.yaxis):
+        _vol_axis(axis)
+    left.set_title("Every out-of-sample forecast (darker = more rows)")
+    left.set_xlabel("predicted volatility, next 21 days")
+    left.set_ylabel("realised volatility, next 21 days")
+
+    edge = (calibration[["mean_pred", "mean_true"]].min().min() - 0.1,
+            calibration[["mean_pred", "mean_true"]].max().max() + 0.1)
+    right.plot(edge, edge, color=INK_MUTED, linewidth=1.0)
+    right.plot(calibration["mean_pred"], calibration["mean_true"], color=SERIES_1, marker="o",
+               markersize=8, markeredgecolor=SURFACE, markeredgewidth=2)
+    right.set_xlim(*edge)
+    right.set_ylim(*edge)
+    for axis in (right.xaxis, right.yaxis):
+        _vol_axis(axis, ticks=(0.15, 0.20, 0.30, 0.40, 0.50))
+    right.set_title("Calibration: deciles of the forecast")
+    right.set_xlabel("mean predicted volatility")
+    right.set_ylabel("mean realised volatility")
+    _annotate(right, f"realised = {intercept:+.3f} + {slope:.3f} × predicted\n"
+                     "(calibrated: 0 and 1, in log units)", loc="upper left")
+    fig.tight_layout()
+    return fig
+
+
+def plot_residuals(residuals: pd.Series, monthly_mean: pd.Series, *, notes: dict) -> plt.Figure:
+    """Distribution of residuals against a normal curve, and their mean over time.
+
+    Parameters
+    ----------
+    residuals
+        Realised minus predicted log volatility, every out-of-sample row.
+    monthly_mean
+        Mean residual per month, indexed by month start.
+    notes
+        Month start (Timestamp) -> label, for the spikes worth naming.
+    """
+    fig, (left, right) = plt.subplots(1, 2, figsize=(11, 4.6),
+                                      gridspec_kw={"width_ratios": [1, 1.4]})
+    r = residuals.to_numpy()
+    mean, sd = r.mean(), r.std()
+    # Run the bins out to the largest residual: the right tail is the point.
+    edges = np.arange(min(r.min(), mean - 5 * sd), r.max() + sd / 10, sd / 10)
+    left.hist(r, bins=edges, density=True, color=SERIES_1, alpha=0.85)
+    grid = np.linspace(edges[0], edges[-1], 400)
+    left.plot(grid, np.exp(-0.5 * ((grid - mean) / sd) ** 2) / (sd * np.sqrt(2 * np.pi)),
+              color=INK_SECONDARY, linewidth=1.2)
+    left.text(mean - 4.9 * sd, 1.5, "normal curve,\nsame mean and sd", fontsize=9,
+              color=INK_SECONDARY, ha="left", va="bottom")
+    left.set_yscale("log")
+    left.set_ylim(1e-4, 8)
+    left.set_title("Residuals: a long right tail")
+    left.set_xlabel("realised − predicted (log volatility)")
+    left.set_ylabel("density (log scale)")
+    over, under = (r > mean + 3 * sd).mean(), (r < mean - 3 * sd).mean()
+    _annotate(left, f"beyond 3 sd: {over:.2%} above, {under:.2%} below\n"
+                    f"(normal: 0.13% each side)", loc="upper right")
+
+    right.plot(monthly_mean.index, monthly_mean.to_numpy(), color=SERIES_1, linewidth=1.2)
+    right.axhline(0.0, color=AXIS, linewidth=1.0)
+    for month, text in notes.items():
+        right.annotate(text, xy=(month, monthly_mean.loc[month]), xytext=(8, 0),
+                       textcoords="offset points", va="center", fontsize=9, color=INK_SECONDARY)
+    right.set_title("Mean residual by forecast month: the misses are shocks")
+    right.set_ylabel("mean residual (log volatility)")
+    fig.tight_layout()
+    return fig
+
+
+def plot_coefficient_stability(folds: pd.DataFrame, blocks: pd.DataFrame) -> plt.Figure:
+    """Coefficients on overlapping folds against coefficients on disjoint blocks.
+
+    Parameters
+    ----------
+    folds
+        Standardised coefficients per walk-forward fold (year x feature). The
+        folds share most of their training rows, so they move little.
+    blocks
+        Standardised coefficients fitted on disjoint periods (block x feature),
+        the honest test of stability. Same columns as `folds`.
+    """
+    if set(folds.columns) != set(blocks.columns):
+        raise ValueError("folds and blocks must have the same feature columns")
+    features = list(folds.columns)
+    blocks = blocks[features]
+    held_by_feature = (coefficient_stability(blocks)["same_sign"] * len(blocks)).round().astype(int)
+    fig, ax = plt.subplots(figsize=(10, 6.2))
+    rows = np.arange(len(features))[::-1]
+    for y, name in zip(rows, features):
+        low, high = folds[name].min(), folds[name].max()
+        ax.plot([low, high], [y + 0.12, y + 0.12], color=SERIES_1, linewidth=6, solid_capstyle="round",
+                label=f"{len(folds)} walk-forward folds (range)" if y == rows[0] else None)
+        ax.scatter(blocks[name], np.full(len(blocks), y - 0.14), s=22, color=SERIES_2,
+                   edgecolors=SURFACE, linewidths=0.8, zorder=3,
+                   label=f"{len(blocks)} disjoint 3-year blocks" if y == rows[0] else None)
+        held = int(held_by_feature[name])
+        ax.annotate(f"{held}/{len(blocks)}", xy=(1.0, y), xycoords=("axes fraction", "data"),
+                    xytext=(8, 0), textcoords="offset points", va="center", fontsize=9,
+                    color=INK_PRIMARY if held == len(blocks) else INK_MUTED)
+    ax.axvline(0.0, color=AXIS, linewidth=1.0)
+    ax.set_yticks(rows, features)
+    ax.tick_params(axis="y", length=0)
+    ax.grid(axis="y", visible=False)
+    ax.annotate("sign held", xy=(1.0, 1.0), xycoords="axes fraction", xytext=(8, 4),
+                textcoords="offset points", fontsize=9, color=INK_SECONDARY, va="bottom")
+    ax.set_xlabel("standardised coefficient (per standard deviation of the feature)")
+    ax.set_title("Overlapping folds make the coefficients look stable; independent blocks show which are")
+    ax.legend(loc="lower right")
+    fig.tight_layout()
+    return fig
+
+
+def _skill_scatter(ax: plt.Axes, stocks: pd.DataFrame, labels: Sequence[str]) -> None:
+    """One dot per stock: skill against the share of variance from big overnight gaps."""
+    x = 100 * stocks["gap_share"]
+    ax.scatter(x, stocks["skill"], s=22, color=SERIES_1, edgecolors=SURFACE, linewidths=0.8, zorder=3)
+    for name in labels:
+        ax.annotate(name, (x[name], stocks.loc[name, "skill"]), xytext=(5, 0),
+                    textcoords="offset points", va="center", fontsize=8.5, color=INK_SECONDARY)
+    ax.set_xscale("log")
+    ax.xaxis.set_major_locator(mpl.ticker.FixedLocator([5, 10, 15, 20, 30]))
+    ax.xaxis.set_major_formatter(mpl.ticker.FuncFormatter(lambda v, _: f"{v:.0f}%"))
+    ax.xaxis.set_minor_locator(mpl.ticker.NullLocator())
+    ax.axhline(0.0, color=AXIS, linewidth=1.0)
+    ax.set_ylim(bottom=min(-0.02, stocks["skill"].min() - 0.02))
+    ax.set_xlabel("share of the stock's variance from its 4 largest overnight gaps a year")
+    ax.set_ylabel("skill vs fitted persistence")
+    rho = stocks["gap_share"].corr(stocks["skill"], method="spearman")
+    above = int((stocks["skill"] > 0).sum())
+    _annotate(ax, f"{above} of {len(stocks)} stocks above zero\nrank correlation {rho:.2f}", loc="upper left")
+
+
+def _bias_bars(ax: plt.Axes, after_gap: pd.DataFrame, *, model: str, baseline: str) -> None:
+    """Mean error of both forecasts, for rows with and without a recent big gap."""
+    centres = np.arange(len(after_gap))
+    for offset, column, colour, name in ((-0.19, "bias_model", SERIES_1, model),
+                                         (0.19, "bias_baseline", SERIES_2, baseline)):
+        values = after_gap[column].to_numpy()
+        ax.bar(centres + offset, values, width=0.36, color=colour, label=name)
+        for x, v in zip(centres + offset, values):
+            ax.annotate(f"{v:+.2f}", (x, v), xytext=(0, -4 if v < 0 else 4), textcoords="offset points",
+                        ha="center", va="top" if v < 0 else "bottom", fontsize=9, color=INK_SECONDARY)
+    ax.set_xticks(centres, [f"{row}\nskill {s:.2f}" for row, s in after_gap["skill"].items()])
+    ax.tick_params(axis="x", length=0)
+    ax.grid(axis="x", visible=False)
+    ax.axhline(0.0, color=AXIS, linewidth=1.0)
+    biases = after_gap[["bias_model", "bias_baseline"]].to_numpy()
+    low, high = min(0.0, biases.min()), max(0.0, biases.max())
+    pad = 0.18 * ((high - low) or 1.0)  # room for the value labels at the bar ends
+    ax.set_ylim(low - pad, high + pad)
+    ax.set_ylabel("mean error, realised − forecast (log)")
+    ax.legend(loc="lower left")
+
+
+def _check_skill_by_stock_inputs(stocks: pd.DataFrame, after_gap: pd.DataFrame, labels: Sequence[str]) -> None:
+    """Refuse inputs that would draw a misleading figure instead of failing."""
+    for frame, name, needed in ((stocks, "stocks", {"gap_share", "skill"}),
+                                (after_gap, "after_gap", {"bias_model", "bias_baseline", "skill"})):
+        absent = sorted(needed - set(frame.columns))
+        if absent:
+            raise ValueError(f"{name} is missing columns {absent}")
+    if len(stocks) < 2 or not stocks.index.is_unique:
+        raise ValueError("stocks needs at least two rows and a unique index")
+    if not (stocks["gap_share"] > 0).all():
+        raise ValueError("gap_share must be positive: it is drawn on a log axis")
+    if len(after_gap) != 2:
+        raise ValueError(f"after_gap must have two rows, got {len(after_gap)}")
+    missing = sorted(set(labels) - set(stocks.index))
+    if missing:
+        raise ValueError(f"labels not among the stocks: {missing}")
+
+
+def plot_skill_by_stock(
+    stocks: pd.DataFrame,
+    after_gap: pd.DataFrame,
+    *,
+    model: str,
+    baseline: str,
+    labels: Sequence[str],
+) -> plt.Figure:
+    """Where the model helps: by stock, and right after a big overnight gap.
+
+    Parameters
+    ----------
+    stocks
+        One row per stock: `gap_share` (fraction of the stock's return variance
+        from its largest overnight gaps) and `skill` against the baseline.
+    after_gap
+        Two rows (e.g. no recent gap / a big gap in the last 21 days) with the
+        mean error of each forecast, `bias_model` and `bias_baseline`, and the
+        model's `skill` on those rows.
+    labels
+        Stocks to name on the scatter.
+    """
+    _check_skill_by_stock_inputs(stocks, after_gap, labels)
+    fig, (left, right) = plt.subplots(1, 2, figsize=(11, 5.2), gridspec_kw={"width_ratios": [1.6, 1]})
+    _skill_scatter(left, stocks, labels)
+    _bias_bars(right, after_gap, model=model, baseline=baseline)
+    fig.suptitle("The model's edge is largest where volatility arrives in overnight jumps",
+                 fontsize=12, fontweight="semibold", color=INK_PRIMARY)
     fig.tight_layout()
     return fig
